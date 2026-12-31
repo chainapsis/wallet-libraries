@@ -4631,6 +4631,7 @@ dependencies = [
  "bip32",
  "blake2b_simd",
  "byteorder",
+ "chacha20poly1305",
  "document-features",
  "flume",
  "futures-util",

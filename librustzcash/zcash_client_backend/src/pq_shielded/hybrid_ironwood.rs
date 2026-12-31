@@ -139,7 +139,7 @@ pub use history::{WalletHistory, replay_block};
 mod build;
 #[cfg(feature = "hybrid-kem")]
 #[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
-pub use build::create;
+pub use build::{HybridHardwareDraft, create, draft_hardware};
 #[cfg(all(feature = "hybrid-kem", feature = "test-dependencies"))]
 pub use build::create_with_before_store;
 mod enhance;

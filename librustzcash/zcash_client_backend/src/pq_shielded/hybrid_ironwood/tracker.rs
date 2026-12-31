@@ -254,6 +254,153 @@ impl OutputTags {
         }
         Ok((output, payload))
     }
+
+    #[cfg(feature = "hybrid-kem")]
+    pub(super) fn encrypt_with_coins(
+        &mut self,
+        key: &ViewingKey,
+        note: &orchard::Note,
+        memo: &Memo,
+        to: &Address,
+        rng: &mut impl CryptoRng,
+    ) -> Result<(JoinSplitOutput, OpaquePayload, [u8; 32]), EncryptionError> {
+        let tag = match &self.counters {
+            _ if !to.pir_discovery() => [0; 32],
+            Some(counters) => counters.tag(&self.network, counters.next, &commitment(note)),
+            None => first_tag(&self.network.genesis, to),
+        };
+        let (output, payload, note_key, coins) = encrypt_with_coins(
+            note,
+            memo,
+            to,
+            &key.payment_viewing_key().to_ovk(Scope::External),
+            tag,
+            rng,
+        )?;
+        if !to.pir_discovery() {
+            return Ok((output, payload, coins));
+        }
+        match &mut self.counters {
+            Some(counters) => counters.advance(counters.next),
+            None => {
+                self.counters = Some(Counters::new(Sequence::Channel, channel_secret(&note_key)))
+            }
+        }
+        Ok((output, payload, coins))
+    }
+}
+
+/// Hybrid note encryption returning the winning 32-byte ML-KEM-1024 encapsulation coins
+/// so an offline hardware signer can independently verify the compact Kemeleon payload and
+/// rebuild the exact `JoinSplitOutput` without Kemeleon randomness crossing QR.
+/// Uses only public upstream `zakura-core/common` primitives (no fork of `common` required).
+#[cfg(feature = "hybrid-kem")]
+pub(super) fn encrypt_with_coins(
+    note: &orchard::Note,
+    memo: &Memo,
+    to: &Address,
+    ovk: &OutgoingViewingKey,
+    tag: Tag,
+    rng: &mut impl CryptoRng,
+) -> Result<(JoinSplitOutput, OpaquePayload, NoteKey, [u8; 32]), EncryptionError> {
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::AeadInOut};
+    use libcrux_ml_kem::mlkem1024;
+    use orchard::{
+        bundle::commitments::hash_ironwood_opaque_payload,
+        note::{ExtractedNoteCommitment, NoteVersion},
+        note_encryption::IronwoodDomain,
+    };
+    use rand::RngExt;
+    use secrecy::zeroize::Zeroizing;
+    use zcash_note_encryption::{Domain, OUT_CIPHERTEXT_SIZE};
+
+    const CONTEXT: &[u8] = b"ironwood-joinsplit-hybrid-mlkem1024-kemeleon-poc1";
+    const NONCE: [u8; 12] = [0; 12];
+
+    fn blake2b32(personal: &[u8; 16], parts: &[&[u8]]) -> [u8; 32] {
+        let mut state = blake2b_simd::Params::new()
+            .hash_length(32)
+            .personal(personal)
+            .to_state();
+        for part in parts {
+            state.update(part);
+        }
+        state.finalize().as_bytes().try_into().expect("32 bytes")
+    }
+
+    fn seal<const C: usize>(key: &[u8; 32], plaintext: &[u8]) -> [u8; C] {
+        let mut ciphertext = [0u8; C];
+        let (body, tag) = ciphertext.split_at_mut(plaintext.len());
+        body.copy_from_slice(plaintext);
+        let made = ChaCha20Poly1305::new(key.into())
+            .encrypt_inout_detached((&NONCE).into(), &[], body.into())
+            .expect("a note is short");
+        tag.copy_from_slice(&made);
+        ciphertext
+    }
+
+    if note.version() != NoteVersion::V3 {
+        return Err(EncryptionError::UnsupportedNoteVersion);
+    }
+    if note.recipient() != *to.ironwood() {
+        return Err(EncryptionError::RecipientMismatch);
+    }
+    let esk = IronwoodDomain::derive_esk(note).ok_or(EncryptionError::MissingEphemeralKey)?;
+    let epk = IronwoodDomain::epk_bytes(&IronwoodDomain::ka_derive_public(note, &esk));
+    let agreed = IronwoodDomain::ka_agree_enc(&esk, &IronwoodDomain::get_pk_d(note));
+
+    let (mut payload_bytes, ss, coins) = (0..64)
+        .find_map(|_| {
+            let coins: [u8; 32] = rng.random();
+            let (ct, ss) = mlkem1024::encapsulate(&(*to.encapsulation_key()).into(), coins);
+            delivery::kemeleon::encode_compact(ct.as_slice(), rng)
+                .map(|encoded| (encoded.to_vec(), Zeroizing::new(ss), coins))
+        })
+        .ok_or(EncryptionError::EncodingExhausted)?;
+    payload_bytes.extend(if to.pir_discovery() {
+        tag
+    } else {
+        rng.random::<Tag>()
+    });
+    let payload =
+        OpaquePayload::from_bytes(payload_bytes).map_err(|_| EncryptionError::InvalidPayload)?;
+
+    let cmx: ExtractedNoteCommitment = note.commitment().into();
+    let payload_hash = hash_ironwood_opaque_payload(&payload);
+    let ctx_hash = blake2b32(b"ZcashIwDlvHybCtx", &[CONTEXT]);
+    let native_kdf = IronwoodDomain::kdf(agreed, &epk);
+    let native: [u8; 32] = native_kdf.as_bytes().try_into().expect("32 bytes");
+    let note_key: NoteKey = blake2b32(
+        b"ZcashIwDlvHybKDF",
+        &[
+            &native,
+            &epk.0,
+            &*ss,
+            &cmx.to_bytes(),
+            payload_hash.as_bytes(),
+            &ctx_hash,
+        ],
+    );
+    let ock = blake2b32(
+        b"Zcash_IrnJSplOck",
+        &[ovk.as_ref(), &note.rho().to_bytes(), &cmx.to_bytes(), &epk.0],
+    );
+    let outgoing_key = Zeroizing::new(blake2b32(
+        b"ZcashIwDlvHybOck",
+        &[&ock, payload_hash.as_bytes(), &ctx_hash],
+    ));
+    let mut outgoing = Zeroizing::new([0u8; 64]);
+    outgoing[..32].copy_from_slice(&note.recipient().to_raw_address_bytes()[11..]);
+    outgoing[32..].copy_from_slice(&note_key);
+    let plaintext = IronwoodDomain::note_plaintext_bytes(note, memo);
+    let out_ciphertext: [u8; OUT_CIPHERTEXT_SIZE] = seal(&outgoing_key, &*outgoing);
+    let output = JoinSplitOutput::from_parts(
+        cmx,
+        epk,
+        seal(&note_key, &plaintext.0),
+        out_ciphertext,
+    );
+    Ok((output, payload, note_key, coins))
 }
 
 fn commitment(note: &orchard::Note) -> [u8; 32] {
